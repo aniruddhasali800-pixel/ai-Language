@@ -1,0 +1,15 @@
+component Badge(
+  label: Text = "New",
+  color: Color = "#4338CA",
+  background: Color = "#EEF2FF"
+) {
+  <Box
+    margin="0 0 10px 0"
+    padding="4px 12px"
+    background="{background}"
+    radius="999px"
+    width="fit-content"
+  >
+    <Text color="{color}">{label}</Text>
+  </Box>
+}

@@ -1,0 +1,16 @@
+component PromoBanner(
+  heading: Text = "Sali Storefront",
+  detail: Text = "Explore products, inspect details, and try mock checkout.",
+  accent: Color = "#786cff"
+) {
+  <Box
+    margin="14px 0 0 0"
+    padding="14px 16px"
+    background="#F5F3FF"
+    border="1px solid {accent}"
+    radius="12px"
+  >
+    <Heading color="#1E1B4B">{heading}</Heading>
+    <Text color="#312E81">{detail}</Text>
+  </Box>
+}

@@ -1,0 +1,7 @@
+<Page title="A simpler way to build for the web">
+  <Border color="#786cff" size="2px" radius="22px" padding="28px">
+    <Heading>Hello from One</Heading>
+    <Text>This page is written in .si.</Text>
+    <Button>Run my first .si page</Button>
+  </Border>
+</Page>

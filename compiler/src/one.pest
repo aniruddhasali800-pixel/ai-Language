@@ -1,0 +1,123 @@
+WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
+COMMENT = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
+
+file = { SOI ~ top_decl* ~ EOI }
+
+top_decl = {
+    import_decl
+  | function_decl
+  | component_decl
+  | page_decl
+  | api_decl
+  | element
+}
+
+import_decl = { "import" ~ ident ~ "from" ~ plain_string }
+
+function_decl = {
+    "function" ~ ident ~ "(" ~ param_list? ~ ")" ~ ("->" ~ type_name)? ~ block
+}
+
+component_decl = {
+    "component" ~ ident ~ "(" ~ param_list? ~ ")" ~ "{" ~ view_item* ~ "}"
+}
+
+page_decl = {
+    "page" ~ ident ~ "{" ~ view_item* ~ "}"
+}
+
+api_decl = {
+    "api" ~ http_method ~ plain_string ~ block
+}
+
+http_method = { "GET" | "POST" | "PUT" | "DELETE" | "PATCH" }
+
+param_list = { param ~ ("," ~ param)* ~ ","? }
+param = { ident ~ ":" ~ type_name ~ ("=" ~ expr)? }
+type_name = { ident }
+
+block = { "{" ~ stmt* ~ "}" }
+
+stmt = {
+    return_json_stmt
+  | return_stmt
+  | let_stmt
+}
+
+return_json_stmt = { "return" ~ "json" ~ object_lit }
+return_stmt = { "return" ~ expr }
+let_stmt = { "let" ~ ident ~ (":" ~ type_name)? ~ "=" ~ expr }
+
+view_item = {
+    load_stmt
+  | let_stmt
+  | ui_node
+}
+
+load_stmt = { "load" ~ ident ~ "from" ~ plain_string }
+
+ui_node = {
+    element
+  | ui_expr
+  | ui_text
+}
+
+element = {
+    self_closing_tag
+  | (open_tag ~ ui_node* ~ close_tag)
+}
+
+self_closing_tag = { "<" ~ ident ~ prop* ~ "/>" }
+open_tag = { "<" ~ ident ~ prop* ~ ">" }
+close_tag = { "</" ~ ident ~ ">" }
+
+prop = { raw_ident ~ "=" ~ prop_value }
+prop_value = { string_lit | ("{" ~ expr ~ "}") }
+
+ui_expr = { "{" ~ expr ~ "}" }
+ui_text = @{ (!("<" | "{" | "}") ~ ANY)+ }
+
+expr = { reload_expr | equality_expr }
+reload_expr = { "reload" ~ ident }
+
+equality_expr = { additive_expr ~ (eq_op ~ additive_expr)* }
+eq_op = { "==" | "!=" }
+
+additive_expr = { postfix_expr ~ (add_op ~ postfix_expr)* }
+add_op = { "+" | "-" }
+
+postfix_expr = { primary_expr ~ postfix_op* }
+postfix_op = { call_args | member_access }
+call_args = { "(" ~ (expr ~ ("," ~ expr)* ~ ","?)? ~ ")" }
+member_access = { "." ~ raw_ident }
+
+primary_expr = {
+    string_lit
+  | number_lit
+  | bool_lit
+  | "(" ~ expr ~ ")"
+  | ident
+}
+
+object_lit = { "{" ~ (object_field ~ ("," ~ object_field)* ~ ","?)? ~ "}" }
+object_field = { raw_ident ~ ":" ~ expr }
+
+plain_string = @{ "\"" ~ plain_string_char* ~ "\"" }
+plain_string_char = { "\\\\" | "\\\"" | !("\"" | "\\") ~ ANY }
+
+string_lit = ${ "\"" ~ string_part* ~ "\"" }
+string_part = { string_interp | string_chars }
+string_interp = { "{" ~ expr ~ "}" }
+string_chars = @{ ("\\\\" | "\\\"" | "\\{" | "\\}" | "\\n" | "\\t" | !("\"" | "{" | "\\") ~ ANY)+ }
+
+number_lit = @{ "-"? ~ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)? }
+bool_lit = @{ ("true" | "false") ~ !(ASCII_ALPHANUMERIC | "_") }
+
+keyword = @{
+    ("import" | "from" | "function" | "component" | "page" | "api"
+    | "return" | "json" | "let" | "load" | "reload" | "true" | "false")
+    ~ !(ASCII_ALPHANUMERIC | "_")
+}
+
+ident = @{ !keyword ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+raw_ident = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }

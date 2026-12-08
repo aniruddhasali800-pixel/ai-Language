@@ -1,0 +1,9 @@
+component Border(
+  color: Color = "#334155",
+  size: Length = "1px",
+  radius: Length = "8px"
+) {
+  <Box border="{size} solid {color}" radius="{radius}" padding="16px">
+    {children}
+  </Box>
+}

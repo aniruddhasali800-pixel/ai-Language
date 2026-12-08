@@ -1,0 +1,25 @@
+<Page route="/products" title="Sali Store — Products">
+  <Box margin="0 0 18px 0">
+    <Nav>
+      <Link href="/">Home</Link>
+      <Link href="/products">Products</Link>
+      <Link href="/cart">Cart</Link>
+      <Link href="/blog">Blog</Link>
+    </Nav>
+  </Box>
+
+  <Border color="#786cff" size="2px" radius="18px" padding="20px">
+    <Heading>Product Catalog</Heading>
+    <Text>Filter by category or search sample products below.</Text>
+  </Border>
+
+  <Box margin="20px 0 0 0">
+    <Shop
+      productsApi="/api/products"
+      cartApi="/api/cart"
+      checkoutApi="/api/checkout"
+      accent="#786cff"
+      mode="catalog"
+    />
+  </Box>
+</Page>

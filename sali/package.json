@@ -1,0 +1,23 @@
+{
+  "name": "sali",
+  "version": "0.1.0",
+  "description": "Sali CLI and Rust-backed compiler package for .si and .one web applications",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "sali": "./bin/sali.js"
+  },
+  "files": [
+    "bin/",
+    "compiler/",
+    "templates/",
+    "README.md"
+  ],
+  "scripts": {
+    "prepare-pack": "node ./scripts/prepare-package.mjs",
+    "prepack": "node ./scripts/prepare-package.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

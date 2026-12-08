@@ -1,0 +1,11 @@
+{
+  "name": "sali-app",
+  "entry": "pages/homepage.si",
+  "pages": [
+    "pages/homepage.si",
+    "pages/products.si",
+    "pages/cart.si",
+    "pages/blog.si"
+  ],
+  "outDir": "."
+}

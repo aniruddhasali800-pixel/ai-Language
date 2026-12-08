@@ -1,0 +1,1707 @@
+use crate::ast::*;
+use crate::error::OneError;
+use crate::semantic::{resolve_import_path, CheckedProject, LoadedModule};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct GeneratedFile {
+    pub path: PathBuf,
+    pub kind: &'static str,
+}
+
+pub fn generate_project(project: &CheckedProject, out_dir: &Path) -> Result<Vec<GeneratedFile>, OneError> {
+    let mut generated = Vec::new();
+    let mut emitted_components = HashSet::<String>::new();
+
+    for module in &project.modules {
+        for comp in &module.program.components {
+            if emitted_components.insert(comp.name.clone()) {
+                let tsx = render_component(comp, module);
+                let dest = out_dir
+                    .join("components")
+                    .join("one")
+                    .join(format!("{}.tsx", comp.name));
+                write_generated(&dest, &tsx)?;
+                generated.push(GeneratedFile {
+                    path: dest,
+                    kind: "component",
+                });
+            }
+        }
+    }
+
+    let entry_module = project
+        .modules
+        .iter()
+        .find(|m| m.canonical_path == project.entry_path)
+        .expect("entry module present in checked project");
+
+    // If a .si or .one page uses <Border>, <Shop>, or <BlogFeed>, emit built-in components.
+    if !emitted_components.contains("Border") && module_uses_tag(entry_module, "Border") {
+        let dest = out_dir.join("components").join("one").join("Border.tsx");
+        write_generated(&dest, &render_builtin_border_component())?;
+        generated.push(GeneratedFile {
+            path: dest,
+            kind: "component",
+        });
+    }
+    if module_uses_tag(entry_module, "Shop") {
+        let dest = out_dir.join("components").join("one").join("ShopCatalog.tsx");
+        write_generated(&dest, &render_builtin_shop_component())?;
+        generated.push(GeneratedFile {
+            path: dest,
+            kind: "component",
+        });
+    }
+    if module_uses_tag(entry_module, "BlogFeed") {
+        let dest = out_dir.join("components").join("one").join("BlogFeed.tsx");
+        write_generated(&dest, &render_builtin_blog_component())?;
+        generated.push(GeneratedFile {
+            path: dest,
+            kind: "component",
+        });
+    }
+
+    for page in &entry_module.program.pages {
+        let tsx = render_page(page, entry_module);
+        let dest = if let Some(route) = &page.route {
+            let trimmed = route.trim_matches('/');
+            if trimmed.is_empty() {
+                out_dir.join("app").join("page.tsx")
+            } else {
+                let mut p = out_dir.join("app");
+                for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+                    p.push(seg);
+                }
+                p.push("page.tsx");
+                p
+            }
+        } else if page.name == "Home" {
+            out_dir.join("app").join("page.tsx")
+        } else {
+            out_dir
+                .join("app")
+                .join(page.name.to_lowercase())
+                .join("page.tsx")
+        };
+        write_generated(&dest, &tsx)?;
+        generated.push(GeneratedFile {
+            path: dest,
+            kind: "page",
+        });
+    }
+
+    // Group API handlers by route path so multiple methods share one route.ts.
+    let mut routes: BTreeMap<String, Vec<&ApiDecl>> = BTreeMap::new();
+    for api in &entry_module.program.apis {
+        routes.entry(api.path.clone()).or_default().push(api);
+    }
+
+    for (route_path, handlers) in routes {
+        let ts = render_api_route(&handlers, entry_module);
+        let rel = route_path.trim_start_matches('/');
+        let mut dest = out_dir.join("app");
+        for seg in rel.split('/').filter(|s| !s.is_empty()) {
+            dest.push(seg);
+        }
+        dest.push("route.ts");
+        write_generated(&dest, &ts)?;
+        generated.push(GeneratedFile {
+            path: dest,
+            kind: "api",
+        });
+    }
+
+    Ok(generated)
+}
+
+fn write_generated(path: &Path, content: &str) -> Result<(), OneError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| OneError::IoError {
+            path: parent.display().to_string(),
+            message: e.to_string(),
+        })?;
+    }
+    fs::write(path, content).map_err(|e| OneError::IoError {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })
+}
+
+fn render_component(comp: &ComponentDecl, module: &LoadedModule) -> String {
+    let mut out = String::new();
+    let needs_client = !comp.loads.is_empty() || contains_event_handler(&comp.body);
+    let has_children = uses_children(&comp.body);
+
+    if needs_client {
+        out.push_str("\"use client\";\n\n");
+    }
+    out.push_str("// Generated by the One compiler. Do not edit by hand.\n");
+    if needs_client && has_children {
+        out.push_str("import { useCallback, useEffect, useState, type ReactNode } from \"react\";\n");
+    } else if needs_client {
+        out.push_str("import { useCallback, useEffect, useState } from \"react\";\n");
+    } else if has_children {
+        out.push_str("import type { ReactNode } from \"react\";\n");
+    }
+
+    emit_component_imports(&mut out, &module.program.imports, &comp.body);
+    out.push('\n');
+
+    emit_functions(&mut out, &module.program.functions);
+
+    let props_name = format!("{}Props", comp.name);
+    out.push_str(&format!("export interface {props_name} {{\n"));
+    for param in &comp.params {
+        let optional = if param.default.is_some() { "?" } else { "" };
+        out.push_str(&format!(
+            "  {}{}: {};\n",
+            param.name,
+            optional,
+            ts_type(&param.ty)
+        ));
+    }
+    if has_children {
+        out.push_str("  children?: ReactNode;\n");
+    }
+    out.push_str("}\n\n");
+
+    out.push_str(&format!("export default function {}({{\n", comp.name));
+    for param in &comp.params {
+        if let Some(def) = &param.default {
+            out.push_str(&format!(
+                "  {} = {},\n",
+                param.name,
+                render_expr(def, &HashSet::new())
+            ));
+        } else {
+            out.push_str(&format!("  {},\n", param.name));
+        }
+    }
+    if has_children {
+        out.push_str("  children,\n");
+    }
+    out.push_str(&format!("}}: {props_name}) {{\n"));
+
+    let load_names: HashSet<String> = comp.loads.iter().map(|l| l.name.clone()).collect();
+    emit_loads(&mut out, &comp.loads);
+    emit_lets(&mut out, &comp.lets, &load_names);
+
+    out.push_str("  return (\n");
+    render_ui_body(&mut out, &comp.body, &load_names, 4);
+    out.push_str("  );\n");
+    out.push_str("}\n");
+
+    out
+}
+
+fn render_page(page: &PageDecl, module: &LoadedModule) -> String {
+    let mut out = String::new();
+    let has_loads = !page.loads.is_empty();
+    let has_reload = contains_event_handler(&page.body);
+    let has_default_button = contains_default_button(&page.body);
+    let needs_client = has_loads || has_reload || has_default_button;
+
+    if needs_client {
+        out.push_str("\"use client\";\n\n");
+    }
+    out.push_str("// Generated by the One compiler. Do not edit by hand.\n");
+    if has_loads {
+        out.push_str("import { useCallback, useEffect, useState } from \"react\";\n");
+    } else if has_default_button {
+        out.push_str("import { useState } from \"react\";\n");
+    }
+    if page.title.is_some() {
+        out.push_str("import Image from \"next/image\";\n");
+    }
+
+    emit_component_imports(&mut out, &module.program.imports, &page.body);
+    out.push('\n');
+
+    emit_functions(&mut out, &module.program.functions);
+
+    out.push_str(&format!("export default function {}Page() {{\n", page.name));
+    let load_names: HashSet<String> = page.loads.iter().map(|l| l.name.clone()).collect();
+    if has_default_button {
+        out.push_str("  const [siActionCount, setSiActionCount] = useState(0);\n\n");
+    }
+    emit_loads(&mut out, &page.loads);
+    emit_lets(&mut out, &page.lets, &load_names);
+
+    let mut main_styles = vec![
+        ("minHeight".to_string(), "\"100vh\"".to_string()),
+        ("padding".to_string(), "\"32px\"".to_string()),
+        ("maxWidth".to_string(), "\"980px\"".to_string()),
+        ("margin".to_string(), "\"0 auto\"".to_string()),
+        (
+            "fontFamily".to_string(),
+            "\"system-ui, -apple-system, sans-serif\"".to_string(),
+        ),
+    ];
+    for prop in &page.props {
+        let css_key = match prop.name.as_str() {
+            "radius" => "borderRadius",
+            other => other,
+        };
+        let rendered_val = render_expr(&prop.value, &load_names);
+        if let Some(existing) = main_styles.iter_mut().find(|(k, _)| k == css_key) {
+            existing.1 = rendered_val;
+        } else {
+            main_styles.push((css_key.to_string(), rendered_val));
+        }
+    }
+    let main_style_str: Vec<String> = main_styles
+        .into_iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect();
+
+    out.push_str("  return (\n");
+    out.push_str(&format!(
+        "    <main style={{{{ {} }}}}>\n",
+        main_style_str.join(", ")
+    ));
+    if let Some(title_expr) = &page.title {
+        out.push_str("      <div style={{ display: \"flex\", alignItems: \"center\", gap: \"12px\", marginBottom: \"20px\" }}>\n");
+        out.push_str("        <Image src=\"/one-logo.png\" alt=\"One logo\" width={40} height={40} priority />\n");
+        out.push_str(&format!(
+            "        <span style={{{{ fontSize: \"1.125rem\", fontWeight: 600, color: \"#0F172A\" }}}}>{{{}}}</span>\n",
+            render_expr(title_expr, &load_names)
+        ));
+        out.push_str("      </div>\n");
+    }
+    let page_opts = RenderOpts {
+        load_names: &load_names,
+        default_button_action: has_default_button,
+    };
+    for node in &page.body {
+        render_ui_node(&mut out, node, page_opts, 6);
+        out.push('\n');
+    }
+    if has_default_button {
+        out.push_str("      {siActionCount > 0 && (\n");
+        out.push_str("        <p style={{ marginTop: \"12px\", fontSize: \"0.875rem\", color: \"#4F46E5\" }}>\n");
+        out.push_str("          One .si page action triggered ({siActionCount})\n");
+        out.push_str("        </p>\n");
+        out.push_str("      )}\n");
+    }
+    out.push_str("    </main>\n");
+    out.push_str("  );\n");
+    out.push_str("}\n");
+    out
+}
+
+fn render_api_route(handlers: &[&ApiDecl], module: &LoadedModule) -> String {
+    let mut out = String::new();
+    out.push_str("// Generated by the One compiler. Do not edit by hand.\n");
+    out.push_str("// Runs on the Next.js Node.js runtime.\n");
+    out.push_str("import { NextResponse } from \"next/server\";\n\n");
+
+    emit_functions(&mut out, &module.program.functions);
+
+    for api in handlers {
+        out.push_str(&format!(
+            "export async function {}() {{\n",
+            api.method.as_str()
+        ));
+        for stmt in &api.body {
+            match stmt {
+                Stmt::Let(lt) => {
+                    out.push_str(&format!(
+                        "  const {} = {};\n",
+                        lt.name,
+                        render_expr(&lt.value, &HashSet::new())
+                    ));
+                }
+                Stmt::Return { value, .. } => {
+                    out.push_str(&format!(
+                        "  return NextResponse.json({});\n",
+                        render_expr(value, &HashSet::new())
+                    ));
+                }
+                Stmt::ReturnJson { fields, .. } => {
+                    out.push_str("  return NextResponse.json({\n");
+                    for f in fields {
+                        out.push_str(&format!(
+                            "    {}: {},\n",
+                            f.key,
+                            render_expr(&f.value, &HashSet::new())
+                        ));
+                    }
+                    out.push_str("  });\n");
+                }
+            }
+        }
+        out.push_str("}\n\n");
+    }
+
+    out
+}
+
+fn emit_component_imports(out: &mut String, imports: &[ImportDecl], body: &[UiNode]) {
+    let used_tags = collect_used_tags(body);
+    let mut imported_names = HashSet::new();
+    for imp in imports {
+        if used_tags.contains(&imp.name) {
+            let _ = resolve_import_path(Path::new("."), &imp.path);
+            imported_names.insert(imp.name.clone());
+            out.push_str(&format!(
+                "import {} from \"@/components/one/{}\";\n",
+                imp.name, imp.name
+            ));
+        }
+    }
+    if used_tags.contains("Border") && !imported_names.contains("Border") {
+        out.push_str("import Border from \"@/components/one/Border\";\n");
+    }
+    if used_tags.contains("Link") {
+        out.push_str("import NextLink from \"next/link\";\n");
+    }
+    if used_tags.contains("Shop") {
+        out.push_str("import ShopCatalog from \"@/components/one/ShopCatalog\";\n");
+    }
+    if used_tags.contains("BlogFeed") {
+        out.push_str("import BlogFeed from \"@/components/one/BlogFeed\";\n");
+    }
+}
+
+fn module_uses_tag(module: &LoadedModule, tag: &str) -> bool {
+    module
+        .program
+        .pages
+        .iter()
+        .any(|p| collect_used_tags(&p.body).contains(tag))
+        || module
+            .program
+            .components
+            .iter()
+            .any(|c| collect_used_tags(&c.body).contains(tag))
+}
+
+fn render_builtin_border_component() -> String {
+    r##"// Generated by the One compiler (built-in Border for .si). Do not edit by hand.
+import type { ReactNode } from "react";
+
+export interface BorderProps {
+  color?: string;
+  size?: string;
+  radius?: string;
+  padding?: string;
+  background?: string;
+  margin?: string;
+  width?: string;
+  height?: string;
+  children?: ReactNode;
+}
+
+export default function Border({
+  color = "#334155",
+  size = "1px",
+  radius = "8px",
+  padding = "16px",
+  background = "transparent",
+  margin = "0",
+  width = "auto",
+  height = "auto",
+  children,
+}: BorderProps) {
+  return (
+    <div
+      style={{
+        border: `${size} solid ${color}`,
+        borderRadius: radius,
+        padding,
+        background,
+        margin,
+        width,
+        height,
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+"##
+    .to_string()
+}
+
+fn render_builtin_shop_component() -> String {
+    r###""use client";
+
+// Generated by the One compiler (built-in ShopCatalog for .si). Do not edit by hand.
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+
+interface Product {
+  id: string;
+  name: string;
+  category: string;
+  price: number;
+  summary: string;
+  description: string;
+  stock: number;
+  badge?: string;
+}
+
+interface CartItem {
+  productId: string;
+  name: string;
+  price: number;
+  quantity: number;
+}
+
+interface CheckoutReceipt {
+  demoOrderId: string;
+  customerName: string;
+  total: number;
+  itemCount: number;
+  note: string;
+}
+
+export interface ShopCatalogProps {
+  productsApi?: string;
+  cartApi?: string;
+  checkoutApi?: string;
+  accent?: string;
+  initialCategory?: string;
+  mode?: string;
+}
+
+export default function ShopCatalog({
+  productsApi = "/api/products",
+  cartApi = "/api/cart",
+  checkoutApi = "/api/checkout",
+  accent = "#786cff",
+  initialCategory = "All",
+  mode = "full",
+}: ShopCatalogProps) {
+  const [products, setProducts] = useState<Product[]>([]);
+  const [categories, setCategories] = useState<string[]>(["All"]);
+  const [search, setSearch] = useState("");
+  const [category, setCategory] = useState(initialCategory);
+  const [selected, setSelected] = useState<Product | null>(null);
+  const [cart, setCart] = useState<CartItem[]>([]);
+  const [subtotal, setSubtotal] = useState(0);
+  const [sourceLabel, setSourceLabel] = useState("mock");
+  const [customerName, setCustomerName] = useState("Sam Buyer");
+  const [customerEmail, setCustomerEmail] = useState("sam@example.com");
+  const [receipt, setReceipt] = useState<CheckoutReceipt | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const loadProducts = useCallback(
+    async (qValue: string, catValue: string) => {
+      const params = new URLSearchParams();
+      if (qValue.trim()) params.set("q", qValue.trim());
+      if (catValue && catValue !== "All") params.set("category", catValue);
+      const url = params.toString() ? `${productsApi}?${params.toString()}` : productsApi;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`Products HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        items: Product[];
+        categories: string[];
+        source?: string;
+      };
+      setProducts(json.items);
+      setCategories(["All", ...json.categories]);
+      if (json.source) setSourceLabel(json.source);
+    },
+    [productsApi]
+  );
+
+  const loadCart = useCallback(async () => {
+    const res = await fetch(cartApi);
+    if (!res.ok) throw new Error(`Cart HTTP ${res.status}`);
+    const json = (await res.json()) as { items: CartItem[]; subtotal: number };
+    setCart(json.items);
+    setSubtotal(json.subtotal);
+  }, [cartApi]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function init() {
+      try {
+        const [prodRes, cartRes] = await Promise.all([
+          fetch(
+            initialCategory !== "All"
+              ? `${productsApi}?category=${encodeURIComponent(initialCategory)}`
+              : productsApi
+          ),
+          fetch(cartApi),
+        ]);
+        if (!prodRes.ok || !cartRes.ok) {
+          throw new Error("Failed to load demo storefront data");
+        }
+        const prodJson = (await prodRes.json()) as {
+          items: Product[];
+          categories: string[];
+          source?: string;
+        };
+        const cartJson = (await cartRes.json()) as {
+          items: CartItem[];
+          subtotal: number;
+        };
+        if (!cancelled) {
+          setProducts(prodJson.items);
+          setCategories(["All", ...prodJson.categories]);
+          if (prodJson.source) setSourceLabel(prodJson.source);
+          setCart(cartJson.items);
+          setSubtotal(cartJson.subtotal);
+          setLoading(false);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setStatusMsg(err instanceof Error ? err.message : "Storefront load failed");
+          setLoading(false);
+        }
+      }
+    }
+    void init();
+    return () => {
+      cancelled = true;
+    };
+  }, [productsApi, cartApi, initialCategory]);
+
+  async function handleFilter(nextSearch: string, nextCat: string) {
+    setSearch(nextSearch);
+    setCategory(nextCat);
+    try {
+      await loadProducts(nextSearch, nextCat);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Filter failed");
+    }
+  }
+
+  async function updateCart(action: "add" | "set" | "remove", productId: string, quantity = 1) {
+    setReceipt(null);
+    const res = await fetch(cartApi, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, productId, quantity }),
+    });
+    if (!res.ok) {
+      setStatusMsg(`Cart update failed (HTTP ${res.status})`);
+      return;
+    }
+    const json = (await res.json()) as { items: CartItem[]; subtotal: number };
+    setCart(json.items);
+    setSubtotal(json.subtotal);
+    setStatusMsg(action === "add" ? "Added item to cart." : "Updated cart.");
+  }
+
+  async function clearCart() {
+    const res = await fetch(cartApi, { method: "DELETE" });
+    if (res.ok) {
+      await loadCart();
+      setStatusMsg("Cart cleared.");
+    }
+  }
+
+  async function handleDemoCheckout(e: FormEvent) {
+    e.preventDefault();
+    const res = await fetch(checkoutApi, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customerName, customerEmail }),
+    });
+    const json = (await res.json()) as CheckoutReceipt & { error?: string };
+    if (!res.ok) {
+      setStatusMsg(json.error ?? "Demo checkout failed");
+      return;
+    }
+    setReceipt(json);
+    setStatusMsg("Demo order placed (sample data only — no payment charged).");
+    await loadCart();
+  }
+
+  const showCatalog = mode !== "cart";
+  const showCart = mode !== "catalog";
+
+  return (
+    <section style={{ display: "grid", gap: "24px" }}>
+      {statusMsg && (
+        <div
+          style={{
+            padding: "10px 14px",
+            borderRadius: "10px",
+            background: "#EEF2FF",
+            color: "#312E81",
+            fontSize: "0.9rem",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+          }}
+        >
+          <span>{statusMsg}</span>
+          <span style={{ fontSize: "0.75rem", opacity: 0.8 }}>Adapter source: {sourceLabel}</span>
+        </div>
+      )}
+
+      {showCatalog && (
+        <div
+          style={{
+            border: "1px solid #E2E8F0",
+            borderRadius: "16px",
+            padding: "20px",
+            background: "#FFFFFF",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: "12px",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: "16px",
+            }}
+          >
+            <h2 style={{ fontSize: "1.25rem", fontWeight: 700, margin: 0, color: "#0F172A" }}>
+              Product Catalog
+            </h2>
+            <input
+              type="search"
+              aria-label="Search products"
+              placeholder="Search products..."
+              value={search}
+              onChange={(e) => void handleFilter(e.target.value, category)}
+              style={{
+                padding: "8px 12px",
+                borderRadius: "8px",
+                border: "1px solid #CBD5E1",
+                minWidth: "220px",
+                fontSize: "0.95rem",
+              }}
+            />
+          </div>
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginBottom: "18px" }}>
+            {categories.map((cat) => {
+              const active = category === cat;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => void handleFilter(search, cat)}
+                  style={{
+                    padding: "6px 14px",
+                    borderRadius: "999px",
+                    border: active ? `1px solid ${accent}` : "1px solid #CBD5E1",
+                    background: active ? accent : "#F8FAFC",
+                    color: active ? "#FFFFFF" : "#334155",
+                    fontWeight: 600,
+                    fontSize: "0.85rem",
+                    cursor: "pointer",
+                  }}
+                >
+                  {cat}
+                </button>
+              );
+            })}
+          </div>
+
+          {loading ? (
+            <p style={{ color: "#64748B" }}>Loading sample products...</p>
+          ) : products.length === 0 ? (
+            <p style={{ color: "#64748B" }}>No products match your search or category filter.</p>
+          ) : (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
+                gap: "16px",
+              }}
+            >
+              {products.map((item) => (
+                <article
+                  key={item.id}
+                  style={{
+                    border: "1px solid #E2E8F0",
+                    borderRadius: "14px",
+                    padding: "16px",
+                    background: "#F8FAFC",
+                    display: "flex",
+                    flexDirection: "column",
+                    justifyContent: "space-between",
+                    gap: "10px",
+                  }}
+                >
+                  <div>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginBottom: "6px",
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: "0.75rem",
+                          fontWeight: 600,
+                          color: accent,
+                        }}
+                      >
+                        {item.category}
+                      </span>
+                      {item.badge && (
+                        <span
+                          style={{
+                            fontSize: "0.7rem",
+                            padding: "2px 8px",
+                            borderRadius: "999px",
+                            background: "#EEF2FF",
+                            color: "#4338CA",
+                            fontWeight: 600,
+                          }}
+                        >
+                          {item.badge}
+                        </span>
+                      )}
+                    </div>
+                    <h3 style={{ fontSize: "1.05rem", fontWeight: 700, margin: "0 0 6px 0", color: "#0F172A" }}>
+                      {item.name}
+                    </h3>
+                    <p style={{ fontSize: "0.875rem", color: "#475569", margin: 0 }}>
+                      {item.summary}
+                    </p>
+                  </div>
+
+                  <div>
+                    <div
+                      style={{
+                        fontSize: "1.05rem",
+                        fontWeight: 700,
+                        color: "#0F172A",
+                        marginBottom: "10px",
+                      }}
+                    >
+                      ${item.price.toFixed(2)}
+                    </div>
+                    <div style={{ display: "flex", gap: "8px" }}>
+                      <button
+                        type="button"
+                        onClick={() => setSelected(item)}
+                        style={{
+                          flex: 1,
+                          padding: "8px 10px",
+                          borderRadius: "8px",
+                          border: "1px solid #CBD5E1",
+                          background: "#FFFFFF",
+                          color: "#0F172A",
+                          fontWeight: 600,
+                          fontSize: "0.82rem",
+                          cursor: "pointer",
+                        }}
+                      >
+                        Details
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void updateCart("add", item.id, 1)}
+                        style={{
+                          flex: 1,
+                          padding: "8px 10px",
+                          borderRadius: "8px",
+                          border: "none",
+                          background: accent,
+                          color: "#FFFFFF",
+                          fontWeight: 600,
+                          fontSize: "0.82rem",
+                          cursor: "pointer",
+                        }}
+                      >
+                        Add to Cart
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+
+          {selected && (
+            <div
+              style={{
+                marginTop: "20px",
+                padding: "18px",
+                borderRadius: "14px",
+                border: `2px solid ${accent}`,
+                background: "#FFFFFF",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start" }}>
+                <div>
+                  <span style={{ fontSize: "0.78rem", fontWeight: 700, color: accent }}>
+                    PRODUCT DETAILS • {selected.category.toUpperCase()}
+                  </span>
+                  <h3 style={{ fontSize: "1.2rem", fontWeight: 700, margin: "4px 0", color: "#0F172A" }}>
+                    {selected.name} — ${selected.price.toFixed(2)}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelected(null)}
+                  style={{
+                    border: "1px solid #CBD5E1",
+                    background: "#F8FAFC",
+                    borderRadius: "8px",
+                    padding: "4px 10px",
+                    cursor: "pointer",
+                  }}
+                >
+                  Close
+                </button>
+              </div>
+              <p style={{ color: "#334155", margin: "8px 0 12px 0", lineHeight: 1.55 }}>
+                {selected.description}
+              </p>
+              <div style={{ display: "flex", gap: "12px", alignItems: "center" }}>
+                <span style={{ fontSize: "0.85rem", color: "#475569" }}>
+                  Sample stock: {selected.stock} available
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void updateCart("add", selected.id, 1)}
+                  style={{
+                    padding: "8px 16px",
+                    borderRadius: "8px",
+                    border: "none",
+                    background: accent,
+                    color: "#FFFFFF",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  Add to Cart
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {showCart && (
+        <div
+          style={{
+            border: "1px solid #E2E8F0",
+            borderRadius: "16px",
+            padding: "20px",
+            background: "#FFFFFF",
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px" }}>
+            <h2 style={{ fontSize: "1.25rem", fontWeight: 700, margin: 0, color: "#0F172A" }}>
+              Cart &amp; Demo Checkout
+            </h2>
+            {cart.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void clearCart()}
+                style={{
+                  border: "1px solid #CBD5E1",
+                  background: "#F8FAFC",
+                  borderRadius: "8px",
+                  padding: "6px 12px",
+                  fontSize: "0.82rem",
+                  cursor: "pointer",
+                }}
+              >
+                Clear Cart
+              </button>
+            )}
+          </div>
+
+          {cart.length === 0 ? (
+            <p style={{ color: "#64748B", margin: 0 }}>
+              Your cart is empty. Add any sample product to test the demo checkout.
+            </p>
+          ) : (
+            <div style={{ display: "grid", gap: "12px" }}>
+              {cart.map((line) => (
+                <div
+                  key={line.productId}
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "10px 12px",
+                    borderRadius: "10px",
+                    background: "#F8FAFC",
+                    border: "1px solid #E2E8F0",
+                  }}
+                >
+                  <div>
+                    <strong style={{ color: "#0F172A" }}>{line.name}</strong>
+                    <div style={{ fontSize: "0.85rem", color: "#475569" }}>
+                      ${line.price.toFixed(2)} each
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                    <button
+                      type="button"
+                      onClick={() => void updateCart("set", line.productId, line.quantity - 1)}
+                      style={{ padding: "4px 10px", borderRadius: "6px", border: "1px solid #CBD5E1", cursor: "pointer" }}
+                    >
+                      -
+                    </button>
+                    <span style={{ minWidth: "24px", textAlign: "center", fontWeight: 600 }}>
+                      {line.quantity}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void updateCart("set", line.productId, line.quantity + 1)}
+                      style={{ padding: "4px 10px", borderRadius: "6px", border: "1px solid #CBD5E1", cursor: "pointer" }}
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void updateCart("remove", line.productId, 0)}
+                      style={{
+                        padding: "4px 10px",
+                        borderRadius: "6px",
+                        border: "1px solid #FECACA",
+                        background: "#FEF2F2",
+                        color: "#B91C1C",
+                        cursor: "pointer",
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+              <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700, fontSize: "1.05rem", paddingTop: "6px" }}>
+                <span>Demo Subtotal</span>
+                <span>${subtotal.toFixed(2)}</span>
+              </div>
+
+              <form onSubmit={(e) => void handleDemoCheckout(e)} style={{ display: "grid", gap: "10px", marginTop: "8px", paddingTop: "12px", borderTop: "1px solid #E2E8F0" }}>
+                <div style={{ fontSize: "0.82rem", color: "#475569" }}>
+                  Demo checkout only — uses sample data and does not process real payments.
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
+                  <input
+                    type="text"
+                    required
+                    aria-label="Demo customer name"
+                    value={customerName}
+                    onChange={(e) => setCustomerName(e.target.value)}
+                    placeholder="Your name"
+                    style={{ flex: 1, minWidth: "180px", padding: "8px 12px", borderRadius: "8px", border: "1px solid #CBD5E1" }}
+                  />
+                  <input
+                    type="email"
+                    required
+                    aria-label="Demo customer email"
+                    value={customerEmail}
+                    onChange={(e) => setCustomerEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    style={{ flex: 1, minWidth: "180px", padding: "8px 12px", borderRadius: "8px", border: "1px solid #CBD5E1" }}
+                  />
+                  <button
+                    type="submit"
+                    style={{
+                      padding: "10px 18px",
+                      borderRadius: "8px",
+                      border: "none",
+                      background: accent,
+                      color: "#FFFFFF",
+                      fontWeight: 700,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Place Demo Order
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {receipt && (
+            <div
+              style={{
+                marginTop: "14px",
+                padding: "14px",
+                borderRadius: "10px",
+                background: "#ECFDF5",
+                border: "1px solid #A7F3D0",
+                color: "#065F46",
+              }}
+            >
+              <strong>Demo Order Confirmed: {receipt.demoOrderId}</strong>
+              <p style={{ margin: "4px 0 0 0", fontSize: "0.9rem" }}>
+                {receipt.customerName} • {receipt.itemCount} item(s) • ${receipt.total.toFixed(2)} — {receipt.note}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+"###
+    .to_string()
+}
+
+fn render_builtin_blog_component() -> String {
+    r###""use client";
+
+// Generated by the One compiler (built-in BlogFeed for .si). Do not edit by hand.
+import { useEffect, useState } from "react";
+
+interface BlogPost {
+  id: string;
+  title: string;
+  summary: string;
+  author: string;
+  publishedAt: string;
+  tag: string;
+}
+
+export interface BlogFeedProps {
+  api?: string;
+  accent?: string;
+}
+
+export default function BlogFeed({
+  api = "/api/posts",
+  accent = "#786cff",
+}: BlogFeedProps) {
+  const [posts, setPosts] = useState<BlogPost[]>([]);
+  const [source, setSource] = useState("mock");
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadPosts() {
+      try {
+        const res = await fetch(api);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = (await res.json()) as { items: BlogPost[]; source?: string };
+        if (!cancelled) {
+          setPosts(json.items);
+          if (json.source) setSource(json.source);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load posts");
+        }
+      }
+    }
+    void loadPosts();
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  if (error) {
+    return <p style={{ color: "#B91C1C" }}>Error loading posts: {error}</p>;
+  }
+
+  return (
+    <section style={{ display: "grid", gap: "14px" }}>
+      <div style={{ fontSize: "0.85rem", color: "#475569" }}>
+        Blog adapter source: <strong>{source}</strong>
+      </div>
+      {posts.map((post) => (
+        <article
+          key={post.id}
+          style={{
+            border: "1px solid #E2E8F0",
+            borderRadius: "14px",
+            padding: "18px",
+            background: "#FFFFFF",
+          }}
+        >
+          <span style={{ fontSize: "0.75rem", fontWeight: 700, color: accent }}>
+            {post.tag.toUpperCase()}
+          </span>
+          <h2 style={{ fontSize: "1.15rem", fontWeight: 700, margin: "4px 0 6px 0", color: "#0F172A" }}>
+            {post.title}
+          </h2>
+          <p style={{ color: "#334155", margin: "0 0 8px 0", lineHeight: 1.5 }}>{post.summary}</p>
+          <div style={{ fontSize: "0.82rem", color: "#64748B" }}>
+            By {post.author} • {post.publishedAt}
+          </div>
+        </article>
+      ))}
+    </section>
+  );
+}
+"###
+    .to_string()
+}
+
+fn contains_default_button(nodes: &[UiNode]) -> bool {
+    for node in nodes {
+        if let UiNode::Element(el) = node {
+            if el.tag == "Button" && !el.props.iter().any(|p| p.name == "onClick") {
+                return true;
+            }
+            if contains_default_button(&el.children) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn uses_children(nodes: &[UiNode]) -> bool {
+    for node in nodes {
+        match node {
+            UiNode::Expr(expr) if expr_uses_ident(expr, "children") => return true,
+            UiNode::Element(el) => {
+                if el
+                    .props
+                    .iter()
+                    .any(|p| expr_uses_ident(&p.value, "children"))
+                    || uses_children(&el.children)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_uses_ident(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Ident { name, .. } => name == target,
+        Expr::String { parts, .. } => parts
+            .iter()
+            .any(|p| matches!(p, StringPart::Interp(e) if expr_uses_ident(e, target))),
+        Expr::Member { object, .. } => expr_uses_ident(object, target),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_uses_ident(a, target)),
+        Expr::Binary { left, right, .. } => {
+            expr_uses_ident(left, target) || expr_uses_ident(right, target)
+        }
+        Expr::Number { .. } | Expr::Bool { .. } | Expr::Reload { .. } => false,
+    }
+}
+
+fn collect_used_tags(nodes: &[UiNode]) -> HashSet<String> {
+    let mut tags = HashSet::new();
+    for node in nodes {
+        if let UiNode::Element(el) = node {
+            tags.insert(el.tag.clone());
+            tags.extend(collect_used_tags(&el.children));
+        }
+    }
+    tags
+}
+
+fn contains_event_handler(nodes: &[UiNode]) -> bool {
+    for node in nodes {
+        if let UiNode::Element(el) = node {
+            if el.props.iter().any(|p| p.name == "onClick") {
+                return true;
+            }
+            if contains_event_handler(&el.children) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn emit_functions(out: &mut String, functions: &[FunctionDecl]) {
+    for func in functions {
+        let params: Vec<String> = func
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, ts_type(&p.ty)))
+            .collect();
+        let ret = func
+            .return_type
+            .as_ref()
+            .map(|(t, _)| format!(": {}", ts_type(t)))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "function {}({}){} {{\n",
+            func.name,
+            params.join(", "),
+            ret
+        ));
+        for stmt in &func.body {
+            match stmt {
+                Stmt::Let(lt) => {
+                    out.push_str(&format!(
+                        "  const {} = {};\n",
+                        lt.name,
+                        render_expr(&lt.value, &HashSet::new())
+                    ));
+                }
+                Stmt::Return { value, .. } => {
+                    out.push_str(&format!(
+                        "  return {};\n",
+                        render_expr(value, &HashSet::new())
+                    ));
+                }
+                Stmt::ReturnJson { fields, .. } => {
+                    let entries: Vec<String> = fields
+                        .iter()
+                        .map(|f| format!("{}: {}", f.key, render_expr(&f.value, &HashSet::new())))
+                        .collect();
+                    out.push_str(&format!("  return {{ {} }};\n", entries.join(", ")));
+                }
+            }
+        }
+        out.push_str("}\n\n");
+    }
+}
+
+fn emit_loads(out: &mut String, loads: &[LoadStmt]) {
+    for load in loads {
+        let cap = capitalize(&load.name);
+        let err_var = format!("{}Error", load.name);
+        let set_err = format!("set{}Error", cap);
+        let set_val = format!("set{}", cap);
+        let reload_fn = format!("reload{}", cap);
+        let path_lit = quote_ts_string(&load.path);
+
+        out.push_str(&format!(
+            "  const [{}, {}] = useState<Record<string, string | number | boolean | null> | null>(null);\n",
+            load.name, set_val
+        ));
+        out.push_str(&format!(
+            "  const [{err_var}, {set_err}] = useState<string | null>(null);\n\n"
+        ));
+        out.push_str(&format!("  const {reload_fn} = useCallback(async () => {{\n"));
+        out.push_str("    try {\n");
+        out.push_str(&format!("      {set_err}(null);\n"));
+        out.push_str(&format!("      const res = await fetch({path_lit});\n"));
+        out.push_str("      if (!res.ok) {\n");
+        out.push_str("        throw new Error(`HTTP ${res.status}`);\n");
+        out.push_str("      }\n");
+        out.push_str("      const data = (await res.json()) as Record<string, string | number | boolean | null>;\n");
+        out.push_str(&format!("      {set_val}(data);\n"));
+        out.push_str("    } catch (err) {\n");
+        out.push_str(&format!(
+            "      {set_err}(err instanceof Error ? err.message : \"Request failed\");\n"
+        ));
+        out.push_str("    }\n");
+        out.push_str("  }, []);\n\n");
+
+        out.push_str("  useEffect(() => {\n");
+        out.push_str("    let cancelled = false;\n");
+        out.push_str("    async function initialLoad() {\n");
+        out.push_str("      try {\n");
+        out.push_str(&format!("        const res = await fetch({path_lit});\n"));
+        out.push_str("        if (!res.ok) {\n");
+        out.push_str("          throw new Error(`HTTP ${res.status}`);\n");
+        out.push_str("        }\n");
+        out.push_str("        const data = (await res.json()) as Record<string, string | number | boolean | null>;\n");
+        out.push_str("        if (!cancelled) {\n");
+        out.push_str(&format!("          {set_val}(data);\n"));
+        out.push_str("        }\n");
+        out.push_str("      } catch (err) {\n");
+        out.push_str("        if (!cancelled) {\n");
+        out.push_str(&format!(
+            "          {set_err}(err instanceof Error ? err.message : \"Request failed\");\n"
+        ));
+        out.push_str("        }\n");
+        out.push_str("      }\n");
+        out.push_str("    }\n");
+        out.push_str("    void initialLoad();\n");
+        out.push_str("    return () => {\n");
+        out.push_str("      cancelled = true;\n");
+        out.push_str("    };\n");
+        out.push_str("  }, []);\n\n");
+    }
+}
+
+fn emit_lets(out: &mut String, lets: &[LetStmt], load_names: &HashSet<String>) {
+    for lt in lets {
+        out.push_str(&format!(
+            "  const {} = {};\n",
+            lt.name,
+            render_expr(&lt.value, load_names)
+        ));
+    }
+    if !lets.is_empty() {
+        out.push('\n');
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RenderOpts<'a> {
+    load_names: &'a HashSet<String>,
+    default_button_action: bool,
+}
+
+fn render_ui_body(
+    out: &mut String,
+    nodes: &[UiNode],
+    load_names: &HashSet<String>,
+    indent: usize,
+) {
+    let opts = RenderOpts {
+        load_names,
+        default_button_action: false,
+    };
+    let pad = " ".repeat(indent);
+    if nodes.len() == 1 {
+        render_ui_node(out, &nodes[0], opts, indent);
+        out.push('\n');
+    } else {
+        out.push_str(&format!("{pad}<>\n"));
+        for node in nodes {
+            render_ui_node(out, node, opts, indent + 2);
+            out.push('\n');
+        }
+        out.push_str(&format!("{pad}</>\n"));
+    }
+}
+
+fn render_ui_node(out: &mut String, node: &UiNode, opts: RenderOpts<'_>, indent: usize) {
+    let pad = " ".repeat(indent);
+    match node {
+        UiNode::Text { value, .. } => {
+            out.push_str(&format!("{pad}{}", escape_jsx_text(value)));
+        }
+        UiNode::Expr(expr) => {
+            out.push_str(&format!("{pad}{{{}}}", render_expr(expr, opts.load_names)));
+        }
+        UiNode::Element(el) => match el.tag.as_str() {
+            "Box" | "Heading" | "Text" | "Button" | "Nav" | "Link" => {
+                render_builtin_element(out, el, opts, indent);
+            }
+            "Shop" => {
+                render_widget_element(out, "ShopCatalog", el, opts, indent);
+            }
+            "BlogFeed" => {
+                render_widget_element(out, "BlogFeed", el, opts, indent);
+            }
+            _ => {
+                render_custom_element(out, el, opts, indent);
+            }
+        },
+    }
+}
+
+fn render_widget_element(
+    out: &mut String,
+    component_name: &str,
+    el: &ElementNode,
+    opts: RenderOpts<'_>,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    let attrs: Vec<String> = el
+        .props
+        .iter()
+        .map(|p| {
+            let val = render_expr(&p.value, opts.load_names);
+            format!("{}={{{}}}", p.name, val)
+        })
+        .collect();
+    let attr_str = if attrs.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", attrs.join(" "))
+    };
+    out.push_str(&format!("{pad}<{component_name}{attr_str} />"));
+}
+
+fn render_builtin_element(
+    out: &mut String,
+    el: &ElementNode,
+    opts: RenderOpts<'_>,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    let html_tag = match el.tag.as_str() {
+        "Box" => "div",
+        "Heading" => "h1",
+        "Text" => "p",
+        "Button" => "button",
+        "Nav" => "nav",
+        "Link" => "NextLink",
+        _ => unreachable!(),
+    };
+
+    let mut style_entries: Vec<(String, String)> = match el.tag.as_str() {
+        "Heading" => vec![
+            ("fontSize".to_string(), "\"1.5rem\"".to_string()),
+            ("fontWeight".to_string(), "700".to_string()),
+            ("margin".to_string(), "\"0 0 8px 0\"".to_string()),
+        ],
+        "Text" => vec![
+            ("fontSize".to_string(), "\"1rem\"".to_string()),
+            ("lineHeight".to_string(), "1.5".to_string()),
+            ("margin".to_string(), "\"0\"".to_string()),
+        ],
+        "Button" => vec![
+            ("cursor".to_string(), "\"pointer\"".to_string()),
+            ("fontWeight".to_string(), "600".to_string()),
+            ("border".to_string(), "\"none\"".to_string()),
+            ("padding".to_string(), "\"10px 18px\"".to_string()),
+            ("borderRadius".to_string(), "\"10px\"".to_string()),
+            ("background".to_string(), "\"#786cff\"".to_string()),
+            ("color".to_string(), "\"#FFFFFF\"".to_string()),
+            ("margin".to_string(), "\"14px 0 0 0\"".to_string()),
+        ],
+        "Nav" => vec![
+            ("display".to_string(), "\"flex\"".to_string()),
+            ("flexWrap".to_string(), "\"wrap\"".to_string()),
+            ("gap".to_string(), "\"10px\"".to_string()),
+            ("alignItems".to_string(), "\"center\"".to_string()),
+        ],
+        "Link" => vec![
+            ("padding".to_string(), "\"8px 14px\"".to_string()),
+            ("borderRadius".to_string(), "\"999px\"".to_string()),
+            ("background".to_string(), "\"#F1F5F9\"".to_string()),
+            ("color".to_string(), "\"#0F172A\"".to_string()),
+            ("fontSize".to_string(), "\"0.9rem\"".to_string()),
+            ("fontWeight".to_string(), "600".to_string()),
+            ("textDecoration".to_string(), "\"none\"".to_string()),
+        ],
+        _ => Vec::new(),
+    };
+
+    let mut on_click: Option<String> = None;
+    let mut href_attr: Option<String> = None;
+
+    for prop in &el.props {
+        if prop.name == "href" && el.tag == "Link" {
+            href_attr = Some(render_expr(&prop.value, opts.load_names));
+            continue;
+        }
+        if prop.name == "onClick" {
+            if let Expr::Reload { target, .. } = &prop.value {
+                on_click = Some(format!("() => void reload{}()", capitalize(target)));
+            }
+            continue;
+        }
+        let css_key = match prop.name.as_str() {
+            "radius" => "borderRadius",
+            other => other,
+        };
+        let rendered_val = render_expr(&prop.value, opts.load_names);
+        if let Some(existing) = style_entries.iter_mut().find(|(k, _)| k == css_key) {
+            existing.1 = rendered_val;
+        } else {
+            style_entries.push((css_key.to_string(), rendered_val));
+        }
+    }
+
+    let mut attrs = Vec::new();
+    if el.tag == "Link" {
+        let target = href_attr.unwrap_or_else(|| "\"/\"".to_string());
+        attrs.push(format!("href={{{target}}}"));
+    }
+    if el.tag == "Button" {
+        attrs.push("type=\"button\"".to_string());
+        if on_click.is_none() && opts.default_button_action {
+            on_click = Some("() => setSiActionCount((c) => c + 1)".to_string());
+        }
+    }
+    if let Some(handler) = on_click {
+        attrs.push(format!("onClick={{{handler}}}"));
+    }
+    if !style_entries.is_empty() {
+        let pairs: Vec<String> = style_entries
+            .into_iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        attrs.push(format!("style={{{{ {} }}}}", pairs.join(", ")));
+    }
+
+    let attr_str = if attrs.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", attrs.join(" "))
+    };
+
+    if el.children.is_empty() {
+        out.push_str(&format!("{pad}<{html_tag}{attr_str} />"));
+    } else if el.children.len() == 1 && !matches!(el.children[0], UiNode::Element(_)) {
+        out.push_str(&format!("{pad}<{html_tag}{attr_str}>"));
+        render_inline_child(out, &el.children[0], opts.load_names);
+        out.push_str(&format!("</{html_tag}>"));
+    } else if el
+        .children
+        .iter()
+        .all(|c| !matches!(c, UiNode::Element(_)))
+    {
+        out.push_str(&format!("{pad}<{html_tag}{attr_str}>"));
+        for child in &el.children {
+            render_inline_child(out, child, opts.load_names);
+        }
+        out.push_str(&format!("</{html_tag}>"));
+    } else {
+        out.push_str(&format!("{pad}<{html_tag}{attr_str}>\n"));
+        for child in &el.children {
+            render_ui_node(out, child, opts, indent + 2);
+            out.push('\n');
+        }
+        out.push_str(&format!("{pad}</{html_tag}>"));
+    }
+}
+
+fn render_custom_element(
+    out: &mut String,
+    el: &ElementNode,
+    opts: RenderOpts<'_>,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    let attrs: Vec<String> = el
+        .props
+        .iter()
+        .map(|p| {
+            let val = render_expr(&p.value, opts.load_names);
+            format!("{}={{{}}}", p.name, val)
+        })
+        .collect();
+    let attr_str = if attrs.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", attrs.join(" "))
+    };
+
+    if el.children.is_empty() {
+        out.push_str(&format!("{pad}<{}{attr_str} />", el.tag));
+    } else {
+        out.push_str(&format!("{pad}<{}{attr_str}>\n", el.tag));
+        for child in &el.children {
+            render_ui_node(out, child, opts, indent + 2);
+            out.push('\n');
+        }
+        out.push_str(&format!("{pad}</{}>", el.tag));
+    }
+}
+
+fn render_inline_child(out: &mut String, node: &UiNode, load_names: &HashSet<String>) {
+    match node {
+        UiNode::Text { value, .. } => out.push_str(&escape_jsx_text(value)),
+        UiNode::Expr(expr) => out.push_str(&format!("{{{}}}", render_expr(expr, load_names))),
+        UiNode::Element(_) => unreachable!(),
+    }
+}
+
+fn render_expr(expr: &Expr, load_names: &HashSet<String>) -> String {
+    match expr {
+        Expr::String { parts, .. } => {
+            if parts.is_empty() {
+                return "\"\"".to_string();
+            }
+            let has_interp = parts.iter().any(|p| matches!(p, StringPart::Interp(_)));
+            if !has_interp {
+                let mut combined = String::new();
+                for part in parts {
+                    if let StringPart::Literal(s) = part {
+                        combined.push_str(s);
+                    }
+                }
+                return quote_ts_string(&combined);
+            }
+            let mut tmpl = String::from("`");
+            for part in parts {
+                match part {
+                    StringPart::Literal(s) => {
+                        for ch in s.chars() {
+                            match ch {
+                                '`' => tmpl.push_str("\\`"),
+                                '\\' => tmpl.push_str("\\\\"),
+                                '$' => tmpl.push_str("\\$"),
+                                '\n' => tmpl.push_str("\\n"),
+                                '\t' => tmpl.push_str("\\t"),
+                                other => tmpl.push(other),
+                            }
+                        }
+                    }
+                    StringPart::Interp(inner) => {
+                        tmpl.push_str("${");
+                        tmpl.push_str(&render_expr(inner, load_names));
+                        tmpl.push('}');
+                    }
+                }
+            }
+            tmpl.push('`');
+            tmpl
+        }
+        Expr::Number { raw, .. } => raw.clone(),
+        Expr::Bool { value, .. } => value.to_string(),
+        Expr::Ident { name, .. } => name.clone(),
+        Expr::Member { object, field, .. } => {
+            if let Expr::Ident { name, .. } = object.as_ref() {
+                if load_names.contains(name) {
+                    return format!(
+                        "({name}Error ? `Error: ${{{name}Error}}` : {name} ? String({name}[\"{field}\"] ?? \"\") : \"Loading...\")"
+                    );
+                }
+            }
+            format!("{}.{}", render_expr(object, load_names), field)
+        }
+        Expr::Call { callee, args, .. } => {
+            let rendered_args: Vec<String> = args
+                .iter()
+                .map(|a| render_expr(a, load_names))
+                .collect();
+            format!("{}({})", callee, rendered_args.join(", "))
+        }
+        Expr::Reload { target, .. } => {
+            format!("() => void reload{}()", capitalize(target))
+        }
+        Expr::Binary {
+            left, op, right, ..
+        } => {
+            let op_str = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Eq => "===",
+                BinOp::Neq => "!==",
+            };
+            format!(
+                "({} {} {})",
+                render_expr(left, load_names),
+                op_str,
+                render_expr(right, load_names)
+            )
+        }
+    }
+}
+
+fn ts_type(ty: &TypeRef) -> &'static str {
+    match ty {
+        TypeRef::Text | TypeRef::Color | TypeRef::Length => "string",
+        TypeRef::Number => "number",
+        TypeRef::Bool => "boolean",
+        TypeRef::Json => "Record<string, unknown>",
+        TypeRef::Unknown(_) => "unknown",
+    }
+}
+
+fn quote_ts_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn escape_jsx_text(s: &str) -> String {
+    s.replace('{', "&#123;").replace('}', "&#125;")
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}

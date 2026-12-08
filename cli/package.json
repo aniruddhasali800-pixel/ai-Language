@@ -1,0 +1,12 @@
+{
+  "name": "one-cli",
+  "version": "0.1.0",
+  "description": "Node.js CLI and dev orchestrator for the One language",
+  "type": "module",
+  "bin": {
+    "one": "./bin/one.js"
+  },
+  "scripts": {
+    "one": "node ./bin/one.js"
+  }
+}

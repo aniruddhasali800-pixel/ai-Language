@@ -1,0 +1,21 @@
+# Dependencies & package artifacts
+node_modules/
+*.tgz
+
+# Build outputs
+.next/
+out/
+build/
+dist/
+compiler/target/
+sali/compiler/
+*.exe
+
+# Next.js generated types
+next-env.d.ts
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+!.env.example

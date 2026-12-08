@@ -1,0 +1,8 @@
+component Greeting(
+  text: Text = "Hello from Greeting!",
+  accent: Color = "#786cff"
+) {
+  <Box margin="14px 0 0 0" padding="12px 14px" background="#F8FAFC" border="1px solid {accent}" radius="12px">
+    <Text color="#0F172A">{text}</Text>
+  </Box>
+}

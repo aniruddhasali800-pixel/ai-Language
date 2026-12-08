@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "sali": "file:sali/sali-0.1.0.tgz"
+  }
+}

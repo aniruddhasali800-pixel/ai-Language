@@ -1,0 +1,35 @@
+import Greeting from "../modules/greeting/Greeting"
+import Badge from "../modules/badge/Badge"
+import PromoBanner from "../modules/banner/PromoBanner"
+
+<Page title="Sali Store — Built with .si">
+  <Box margin="0 0 18px 0">
+    <Nav>
+      <Link href="/">Home</Link>
+      <Link href="/products">Products</Link>
+      <Link href="/cart">Cart</Link>
+      <Link href="/blog">Blog</Link>
+    </Nav>
+  </Box>
+
+  <Border color="#786cff" size="2px" radius="22px" padding="28px">
+    <Badge label="Sali v0.1 • .si Storefront" color="#4338CA" background="#EEF2FF" />
+    <Heading>Hello from Sali</Heading>
+    <Text>This e-commerce homepage is written in .si (homepage.si) and compiled by Rust into React and Next.js.</Text>
+    <Greeting text="Welcome to the Sali sample store!" accent="#786cff" />
+    <PromoBanner
+      heading="Modular .si Components"
+      detail="Search products, filter by category, inspect product details, manage your cart, and place a mock demo order below."
+      accent="#786cff"
+    />
+  </Border>
+
+  <Box margin="24px 0 0 0">
+    <Shop
+      productsApi="/api/products"
+      cartApi="/api/cart"
+      checkoutApi="/api/checkout"
+      accent="#786cff"
+    />
+  </Box>
+</Page>

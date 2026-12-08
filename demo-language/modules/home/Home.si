@@ -1,0 +1,10 @@
+component Home(
+  title: Text = "Home",
+  subtitle: Text = "Reusable home module written in .si",
+  accent: Color = "#786cff"
+) {
+  <Box margin="14px 0 0 0" padding="14px" background="#F8FAFC" border="1px solid {accent}" radius="12px">
+    <Heading color="#0F172A">{title}</Heading>
+    <Text color="#334155">{subtitle}</Text>
+  </Box>
+}

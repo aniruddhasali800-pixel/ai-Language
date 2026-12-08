@@ -1,0 +1,39 @@
+import Border from "../components/Border"
+
+function greeting(name: Text) -> Text {
+  return "Hello, {name}!"
+}
+
+page Home {
+  load apiGreeting from "/api/greeting"
+
+  <Border color="#2563EB" size="2px" radius="12px">
+    <Heading color="#0F172A">{greeting("Sam")}</Heading>
+    <Text color="#334155">A simple bordered card.</Text>
+
+    <Box
+      margin="16px 0 0 0"
+      padding="12px"
+      background="#F8FAFC"
+      border="1px solid #E2E8F0"
+      radius="8px"
+      width="100%"
+    >
+      <Text color="#0F172A">API response: {apiGreeting.message}</Text>
+      <Button
+        onClick={reload apiGreeting}
+        margin="10px 0 0 0"
+        padding="8px 14px"
+        background="#2563EB"
+        color="#FFFFFF"
+        radius="6px"
+      >
+        Refresh Greeting
+      </Button>
+    </Box>
+  </Border>
+}
+
+api GET "/api/greeting" {
+  return json { message: greeting("World") }
+}
